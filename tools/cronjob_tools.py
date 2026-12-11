@@ -562,6 +562,12 @@ def _format_job(job: Dict[str, Any]) -> Dict[str, Any]:
         result["enabled_toolsets"] = job["enabled_toolsets"]
     if job.get("workdir"):
         result["workdir"] = job["workdir"]
+    if job.get("progress_probe"):
+        result["progress_probe"] = job["progress_probe"]
+        result["progress_state"] = job.get("progress_state") or {
+            "no_progress_streak": 0,
+            "last_fingerprint": None,
+        }
     return result
 
 
@@ -641,6 +647,8 @@ def cronjob(
     workdir: Optional[str] = None,
     no_agent: Optional[bool] = None,
     attach_to_session: Optional[bool] = None,
+    progress_script: Optional[str] = None,
+    progress_goal: Optional[str] = None,
     task_id: str = None,
 ) -> str:
     """Unified cron job management tool."""
@@ -676,6 +684,15 @@ def cronjob(
             # Validate script path before storing
             if script:
                 script_error = _validate_cron_script_path(script)
+                if script_error:
+                    return tool_error(script_error, success=False)
+            if bool(progress_goal) != bool(progress_script):
+                return tool_error(
+                    "progress_script and progress_goal must be provided together.",
+                    success=False,
+                )
+            if progress_script:
+                script_error = _validate_cron_script_path(progress_script)
                 if script_error:
                     return tool_error(script_error, success=False)
 
@@ -714,6 +731,8 @@ def cronjob(
                 workdir=_normalize_optional_job_value(workdir),
                 no_agent=_no_agent,
                 attach_to_session=attach_to_session,
+                progress_script=_normalize_optional_job_value(progress_script),
+                progress_goal=_normalize_optional_job_value(progress_goal),
             )
             _notify_provider_jobs_changed_safe()
             _create_message = f"Cron job '{job['name']}' created."
@@ -871,6 +890,44 @@ def cronjob(
                     if script_error:
                         return tool_error(script_error, success=False)
                 updates["script"] = _normalize_optional_job_value(script) if script else None
+            if progress_script is not None or progress_goal is not None:
+                existing_probe = dict(job.get("progress_probe") or {})
+                probe = dict(existing_probe)
+                if progress_script is not None:
+                    if progress_script:
+                        script_error = _validate_cron_script_path(progress_script)
+                        if script_error:
+                            return tool_error(script_error, success=False)
+                        probe["script"] = _normalize_optional_job_value(progress_script)
+                    else:
+                        probe = {}
+                if progress_goal is not None:
+                    if progress_goal:
+                        probe["goal"] = _normalize_optional_job_value(progress_goal)
+                    else:
+                        probe = {}
+                if probe and (not probe.get("script") or not probe.get("goal")):
+                    return tool_error(
+                        "progress_script and progress_goal must be provided together.",
+                        success=False,
+                    )
+                if probe:
+                    probe.setdefault("pause_after", 3)
+                    updates["progress_probe"] = probe
+                    if probe != existing_probe:
+                        updates["progress_state"] = {
+                            "no_progress_streak": 0,
+                            "last_fingerprint": None,
+                        }
+                    else:
+                        updates.setdefault(
+                            "progress_state",
+                            job.get("progress_state")
+                            or {"no_progress_streak": 0, "last_fingerprint": None},
+                        )
+                else:
+                    updates["progress_probe"] = None
+                    updates["progress_state"] = None
             if context_from is not None:
                 # Empty string / empty list clears the field; otherwise validate
                 # each referenced job exists before storing. Normalized to a list
@@ -1036,6 +1093,18 @@ Important safety rule: cron-run sessions should not recursively schedule more cr
                 "type": "string",
                 "description": "Optional absolute path to run the job from. When set, AGENTS.md / CLAUDE.md / .cursorrules from that directory are injected into the system prompt, and the terminal/file/code_exec tools use it as their working directory — useful for running a job inside a specific project repo. Must be an absolute path that exists. When unset (default), preserves the original behaviour: no project context files, tools use the scheduler's cwd. On update, pass an empty string to clear. Jobs with workdir run sequentially (not parallel) to keep per-job directories isolated."
             },
+            "progress_script": {
+                "type": "string",
+                "description": (
+                    "Objective acceptance probe for continuation jobs; progress_goal is required with it. The script runs before and after each agent run and must emit JSON exactly shaped as {\"schema\":\"hermes.progress.v1\",\"criteria\":{\"bounded_acceptance_fact\":false}}. Criteria are Boolean, stable across runs, and progress only when at least one false criterion becomes true without any true criterion regressing. Activity proxies—including commits, changed files, test/run counts, scheduler iterations, timestamps, and agent prose—are rejected. Unchanged evidence backs off the job and pauses it after three consecutive non-progress runs. Relative paths resolve under the Hermes scripts directory. On update, pass an empty string to clear the probe and goal."
+                ),
+            },
+            "progress_goal": {
+                "type": "string",
+                "description": (
+                    "Plain-language acceptance goal measured by progress_script. Used in the automatic pause explanation."
+                ),
+            },
             "attach_to_session": {
                 "type": "boolean",
                 "description": "When True, this job becomes CONTINUABLE: the user can reply to its delivery and the agent has the brief in context instead of asking 'what is that?'. On thread-capable platforms (Telegram topics, Discord/Slack threads) a dedicated thread is opened for the job and its replies; on DM-only platforms (WhatsApp/Signal) the brief is mirrored into the origin DM session. Use this for conversational recurring jobs the user will reply to — daily briefings, reminders that kick off follow-up work. Leave unset for fire-and-forget alerts/watchdogs. Overrides the global cron.mirror_delivery config for this one job. Only the origin chat is touched (never fan-out targets); no effect when deliver='local'."
@@ -1097,6 +1166,8 @@ registry.register(
         enabled_toolsets=args.get("enabled_toolsets"),
         workdir=args.get("workdir"),
         no_agent=args.get("no_agent"),
+        progress_script=args.get("progress_script"),
+        progress_goal=args.get("progress_goal"),
         task_id=kw.get("task_id"),
     ),
     check_fn=check_cronjob_requirements,

@@ -32,7 +32,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -281,7 +281,19 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, claim_dispatch, heartbeat_run_claim
+from cron.jobs import (
+    StaleProgressRevisionError,
+    get_job,
+    get_due_jobs,
+    mark_job_run,
+    normalize_progress_snapshot,
+    pause_job_for_probe_revision,
+    save_job_output,
+    update_job,
+    advance_next_run,
+    claim_dispatch,
+    heartbeat_run_claim,
+)
 from cron.executions import create_execution, finish_execution, mark_execution_running
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
@@ -335,6 +347,7 @@ _running_lock = threading.Lock()
 # plausible-looking final response from truncated output — can never
 # overwrite the interrupted status with a false "ok" (#60432).
 _interrupted_job_ids: set = set()
+_persisted_interrupted_job_ids: set = set()
 
 
 def get_running_job_ids() -> "frozenset[str]":
@@ -380,16 +393,17 @@ def mark_running_jobs_interrupted(reason: str) -> list:
 
     Returns the list of job IDs marked, for the caller to log.
     """
+    marked = []
     with _running_lock:
         job_ids = list(_running_job_ids)
         _interrupted_job_ids.update(job_ids)
-    marked = []
-    for job_id in job_ids:
-        try:
-            mark_job_run(job_id, False, reason)
-            marked.append(job_id)
-        except Exception as e:
-            logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
+        for job_id in job_ids:
+            try:
+                mark_job_run(job_id, False, reason)
+                _persisted_interrupted_job_ids.add(job_id)
+                marked.append(job_id)
+            except Exception as e:
+                logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
     return marked
 
 
@@ -401,21 +415,39 @@ def _is_interrupted(job_id: str) -> bool:
     whose tool subprocess was killed mid-flight may still produce a
     plausible-looking ``final_response`` from the truncated output, and
     that must not go out to the user as if it were a normal result.
-    Unlike ``_consume_interrupted_flag`` below, this does not clear the
-    flag: the later, authoritative check (right before ``last_status`` is
-    written) still needs to see it."""
+    Unlike the later atomic finalization claim, this does not clear the
+    flag: the authoritative check before ``last_status`` is written still
+    needs to see it."""
     with _running_lock:
         return job_id in _interrupted_job_ids
 
 
-def _consume_interrupted_flag(job_id: str) -> bool:
-    """Return True and clear the flag if the shutdown path already marked
-    ``job_id`` interrupted (see ``mark_running_jobs_interrupted``).
+def _finalize_job_run(job_id: str, persist):
+    """Persist exactly once before a run leaves the shutdown-visible set.
 
-    Called by ``run_one_job`` right before it would otherwise write its own
-    ``last_status``. Consuming (discarding) rather than just checking keeps
-    the flag from leaking across a later, unrelated run of the same job ID
-    (recurring jobs reuse their ID every fire)."""
+    ``persist`` receives whether shutdown selected the run. Shutdown itself
+    persists eagerly; in that case this function reads the authoritative row
+    rather than writing the same completion a second time.
+    """
+    with _running_lock:
+        interrupted = job_id in _interrupted_job_ids
+        if interrupted and job_id in _persisted_interrupted_job_ids:
+            authoritative = get_job(job_id)
+        else:
+            authoritative = persist(interrupted)
+        _persisted_interrupted_job_ids.discard(job_id)
+        _interrupted_job_ids.discard(job_id)
+        _running_job_ids.discard(job_id)
+        return authoritative, interrupted
+
+
+def _consume_interrupted_flag(job_id: str) -> bool:
+    """Return True and clear an existing interruption flag.
+
+    Retained for narrow callers and tests. ``run_one_job`` uses
+    ``_claim_job_finalization`` so shutdown selection and finalization have one
+    atomic boundary.
+    """
     with _running_lock:
         if job_id in _interrupted_job_ids:
             _interrupted_job_ids.discard(job_id)
@@ -2542,6 +2574,20 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         "findings normally, or say [SILENT] and nothing more.]\n\n"
     )
     prompt = cron_hint + prompt
+    progress_probe = job.get("progress_probe")
+    if isinstance(progress_probe, dict) and progress_probe.get("script"):
+        progress_goal = str(progress_probe.get("goal") or "the bounded acceptance target")
+        continuation_hint = (
+            "[GUARDED CONTINUATION: Your objective is "
+            f"{progress_goal}. Do not optimize for the scheduler interval or stop after an "
+            "arbitrarily small code slice. Work for as long as the available agent run permits, "
+            "and use independent coding agents when they materially improve the chance of reaching "
+            "acceptance. A commit, changed files, tests executed, or a status report is not progress. "
+            "Continue until at least one external acceptance criterion becomes true, the full target "
+            "is reached, or you establish a concrete blocker that this run cannot resolve. Never "
+            "claim success merely because activity occurred.]\n\n"
+        )
+        prompt = continuation_hint + prompt
     if skills is None:
         legacy = job.get("skill")
         skills = [legacy] if legacy else []
@@ -3893,6 +3939,7 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
     execution_id = job.get("execution_id")
     if not execution_id:
         execution_id = create_execution(job["id"], source="direct")["id"]
+    run_finalized = False
     try:
         # Pre-run dispatch claim (issue #38758): atomically commit a finite
         # one-shot's dispatch BEFORE its side effect runs, so a tick that dies
@@ -3916,6 +3963,56 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         # The attempt is claimed durably before executor/provider dispatch and
         # becomes running only immediately before the actual run.
         mark_execution_running(execution_id)
+
+        # Continuation jobs may opt into an objective progress probe. Measure
+        # acceptance evidence before the agent runs; a broken probe fails closed
+        # so the scheduler never silently falls back to ungoverned repetition.
+        progress_probe = job.get("progress_probe")
+        progress_script: Optional[str] = None
+        progress_before: Optional[str] = None
+        progress_after: Optional[str] = None
+        progress_revision: Optional[str] = None
+        if isinstance(progress_probe, dict) and progress_probe.get("script"):
+            progress_script = str(progress_probe["script"])
+            progress_revision = str(progress_probe.get("revision") or "")
+            probe_ok, probe_output = _run_job_script(
+                progress_script,
+                workdir=job.get("workdir"),
+            )
+            if not probe_ok:
+                reason = (
+                    f"Progress probe failed before run: {probe_output}. The job was paused "
+                    "rather than continuing without an objective progress guard."
+                )
+                paused = pause_job_for_probe_revision(
+                    job["id"], progress_revision or "", reason=reason
+                )
+                if paused:
+                    _notify_provider_jobs_changed()
+                    raise RuntimeError(reason)
+                reason = (
+                    "Progress probe contract changed before its failed pre-run check "
+                    "completed; the stale run was aborted without pausing the replacement."
+                )
+                raise StaleProgressRevisionError(reason)
+            try:
+                progress_before = normalize_progress_snapshot(probe_output)
+            except ValueError as exc:
+                reason = (
+                    f"Progress probe was invalid before run: {exc}. The job was paused "
+                    "rather than accepting activity as capability progress."
+                )
+                paused = pause_job_for_probe_revision(
+                    job["id"], progress_revision or "", reason=reason
+                )
+                if paused:
+                    _notify_provider_jobs_changed()
+                    raise RuntimeError(reason)
+                reason = (
+                    "Progress probe contract changed before its failed pre-run check "
+                    "completed; the stale run was aborted without pausing the replacement."
+                )
+                raise StaleProgressRevisionError(reason) from exc
 
         # Run the job under the profile's secret scope. get_secret() fails
         # closed outside a scope once profile isolation is in play (multiple
@@ -3957,25 +4054,55 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         finally:
             reset_secret_scope(_scope_token)
 
+        if progress_before is not None and progress_script is not None:
+            probe_ok, probe_output = _run_job_script(
+                progress_script,
+                workdir=job.get("workdir"),
+            )
+            if probe_ok:
+                try:
+                    progress_after = normalize_progress_snapshot(probe_output)
+                except ValueError as exc:
+                    probe_error = (
+                        f"Progress probe was invalid after run: {exc}. The job was paused "
+                        "rather than accepting activity as capability progress."
+                    )
+                    combined_error = (
+                        f"{error} Additionally, {probe_error}" if error else probe_error
+                    )
+                    paused = pause_job_for_probe_revision(
+                        job["id"], progress_revision or "", reason=combined_error
+                    )
+                    if paused:
+                        success = False
+                        error = combined_error
+                        _notify_provider_jobs_changed()
+            else:
+                probe_error = (
+                    f"Progress probe failed after run: {probe_output}. The job was paused "
+                    "rather than continuing without an objective progress guard."
+                )
+                combined_error = (
+                    f"{error} Additionally, {probe_error}" if error else probe_error
+                )
+                paused = pause_job_for_probe_revision(
+                    job["id"], progress_revision or "", reason=combined_error
+                )
+                if paused:
+                    success = False
+                    error = combined_error
+                    _notify_provider_jobs_changed()
+
         # Everything from here through delivery runs with the agent still live
         # (deferred teardown). Wrap it ALL in a try/finally so that if any step
-        # between run_job returning and delivery — save_job_output, the [SILENT]
-        # / empty-response computation, or _deliver_result itself — raises, the
-        # deferred agent is still torn down. Otherwise the outer `except` would
-        # swallow the error and leak the agent's subprocesses/clients (#10200).
+        # between run_job returning and delivery raises, the deferred agent is
+        # still torn down. Progress is persisted before delivery so the message
+        # is derived from authoritative locked state, never a stale prediction.
         delivery_error = None
+        progress_result: Optional[Dict[str, Any]] = None
         try:
-            output_file = save_job_output(job["id"], output)
-            if verbose:
-                logger.info("Output saved to: %s", output_file)
-
             # If the gateway shutdown killed this job's tool subprocess
-            # mid-flight (#60432), the agent may still have produced a
-            # plausible-looking final_response from the truncated output --
-            # force the failure path so the delivered message is an honest
-            # "this run was interrupted" summary instead of that response.
-            # Peek-only: the flag stays set for the authoritative check
-            # right before mark_job_run below.
+            # mid-flight (#60432), force the failure path before bookkeeping.
             if success and _is_interrupted(job["id"]):
                 success = False
                 error = (
@@ -3983,21 +4110,79 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
                     "(tool subprocess was killed mid-flight)."
                 )
 
-            # Deliver the final response to the origin/target chat.
-            # If the agent responded with [SILENT], skip delivery (but
-            # output is already saved above).  Failed jobs always deliver.
-            deliver_content = final_response if success else _summarize_cron_failure_for_delivery(job, error)
-            # Treat whitespace-only final responses the same as empty
-            # responses: do not deliver a blank message, and let the
-            # empty-response guard below mark the run as a soft failure.
-            should_deliver = bool(deliver_content.strip())
+            # Empty final responses are soft failures, not successful no-ops.
+            empty_response = success and not final_response.strip()
+            if empty_response:
+                success = False
+                error = (
+                    "Agent completed but produced empty response "
+                    "(model error, timeout, or misconfiguration)"
+                )
+
+            interruption_error = (
+                "Interrupted by gateway shutdown before the run finished "
+                "(tool subprocess was killed mid-flight)."
+            )
+
+            def persist_finalization(selected_by_shutdown: bool):
+                return mark_job_run(
+                    job["id"],
+                    False if selected_by_shutdown else success,
+                    interruption_error if selected_by_shutdown else error,
+                    delivery_error=None,
+                    progress_before=None if selected_by_shutdown else progress_before,
+                    progress_after=None if selected_by_shutdown else progress_after,
+                    progress_revision=None if selected_by_shutdown else progress_revision,
+                )
+
+            progress_result, interrupted = _finalize_job_run(
+                job["id"], persist_finalization
+            )
+            run_finalized = True
+            if interrupted:
+                success = False
+                error = interruption_error
+                progress_before = None
+                progress_after = None
+            if progress_result and progress_before is not None and progress_after is not None:
+                progress_state = progress_result.get("progress_state") or {}
+                if (
+                    progress_result.get("state") == "paused"
+                    or int(progress_state.get("no_progress_streak") or 0) >= 2
+                ):
+                    _notify_provider_jobs_changed()
+
+            progress_pause_message: Optional[str] = None
+            if (
+                progress_result
+                and progress_before is not None
+                and progress_after is not None
+                and progress_result.get("state") == "paused"
+                and progress_result.get("paused_reason")
+            ):
+                progress_pause_message = str(progress_result.get("paused_reason") or "")
+                if progress_pause_message:
+                    output = f"{output or ''}\n\n{progress_pause_message}".strip()
+
+            output_file = save_job_output(job["id"], output)
+            if verbose:
+                logger.info("Output saved to: %s", output_file)
+
+            # Deliver the final response to the origin/target chat. On the
+            # third unchanged run, replace ordinary prose with the pause reason.
+            deliver_content = (
+                progress_pause_message
+                if progress_pause_message
+                else (
+                    final_response
+                    if success
+                    else _summarize_cron_failure_for_delivery(job, error)
+                )
+            )
+            should_deliver = bool(deliver_content.strip()) and (
+                not empty_response or bool(progress_pause_message)
+            )
             unresolved_origin = False
-            # Cron silence suppression — see _is_cron_silence_response.  Replaces the
-            # old `SILENT_MARKER in ...upper()` substring check, which both leaked
-            # bracketless near-markers ("SILENT" / "NO_REPLY") and wrongly swallowed
-            # a real report that merely quoted "[SILENT]" mid-sentence (#51438,
-            # #46917).  Keeps the intentional bracketed-prefix / trailing-line
-            # tolerance the cron contract relies on.
             if should_deliver and success and _is_cron_silence_response(deliver_content):
                 logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
                 should_deliver = False
@@ -4014,20 +4199,12 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
                     logger.error("Delivery failed for job %s: %s", job["id"], de)
         finally:
             # Tear down the deferred agent(s) now that save + delivery have run
-            # (or raised). Must happen on every path so cron agents never leak
-            # their subprocesses/clients (#10200).
+            # (or raised). Must happen on every path so cron agents never leak.
             for _deferred_agent in _deferred_agents:
                 _teardown_cron_agent(_deferred_agent, job["id"])
 
-        # Treat empty final_response as a soft failure so last_status
-        # is not "ok" — the agent ran but produced nothing useful.
-        # (issue #8585)
-        if success and not final_response.strip():
-            success = False
-            error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
-
-        if not _consume_interrupted_flag(job["id"]):
-            mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+        if delivery_error:
+            update_job(job["id"], {"last_delivery_error": delivery_error})
         normalized_deliver = _normalize_deliver_value(job.get("deliver", "local"))
         if delivery_error:
             delivery_outcome = "failed"
@@ -4058,8 +4235,24 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         _err_text = str(e) or type(e).__name__
         logger.error("Error processing job %s: %s", job['id'], _err_text)
         try:
-            if not _consume_interrupted_flag(job["id"]):
-                mark_job_run(job["id"], False, _err_text)
+            if isinstance(e, StaleProgressRevisionError) or run_finalized:
+                # A stale dispatch must not rewrite its replacement. Likewise,
+                # archival or delivery failures after durable finalization must
+                # not finalize the same attempt a second time.
+                pass
+            else:
+                interruption_error = (
+                    "Interrupted by gateway shutdown before the run finished "
+                    "(tool subprocess was killed mid-flight)."
+                )
+                _finalize_job_run(
+                    job["id"],
+                    lambda selected_by_shutdown: mark_job_run(
+                        job["id"],
+                        False,
+                        interruption_error if selected_by_shutdown else _err_text,
+                    ),
+                )
         except Exception as record_err:
             # Never let bookkeeping mask the original interruption.
             logger.error(

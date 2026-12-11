@@ -964,6 +964,9 @@ class TestSilentDelivery:
             False,
             "Agent completed but produced empty response (model error, timeout, or misconfiguration)",
             delivery_error=None,
+            progress_before=None,
+            progress_after=None,
+            progress_revision=None,
         )
 
 
@@ -1002,6 +1005,22 @@ class TestBuildJobPromptSilentHint:
         result = _build_job_prompt(job)
         assert "[SILENT]" in result
         assert "Check for updates" in result
+
+    def test_guarded_continuation_gets_large_slice_guidance(self):
+        result = _build_job_prompt(
+            {
+                "prompt": "Implement the milestone",
+                "progress_probe": {
+                    "script": "acceptance.py",
+                    "goal": "native GPT training acceptance",
+                },
+            }
+        )
+        assert "Do not optimize for the scheduler interval" in result
+        assert "arbitrarily small code slice" in result
+        assert "use independent coding agents" in result
+        assert "commit, changed files, tests executed" in result
+        assert "native GPT training acceptance" in result
 
 
 class TestParseWakeGate:

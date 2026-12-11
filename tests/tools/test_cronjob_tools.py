@@ -246,6 +246,93 @@ class TestUnifiedCronjobTool:
         assert listing["jobs"][0]["name"] == "Server Check"
         assert listing["jobs"][0]["state"] == "scheduled"
 
+    def test_create_and_update_progress_governor(self, monkeypatch):
+        monkeypatch.setattr(
+            "tools.cronjob_tools._validate_cron_script_path", lambda path: ""
+        )
+        created = json.loads(
+            cronjob(
+                action="create",
+                prompt="Finish acceptance",
+                schedule="every 15m",
+                progress_script="acceptance.py",
+                progress_goal="native acceptance evidence",
+            )
+        )
+        assert created["success"] is True
+        assert created["job"]["progress_probe"]["script"] == "acceptance.py"
+        assert created["job"]["progress_probe"]["goal"] == "native acceptance evidence"
+
+        updated = json.loads(
+            cronjob(
+                action="update",
+                job_id=created["job_id"],
+                progress_goal="full acceptance evidence",
+            )
+        )
+        assert updated["success"] is True
+        assert updated["job"]["progress_probe"]["goal"] == "full acceptance evidence"
+
+    def test_create_rejects_progress_goal_without_script(self):
+        result = json.loads(
+            cronjob(
+                action="create",
+                prompt="Finish acceptance",
+                schedule="every 15m",
+                progress_goal="native acceptance evidence",
+            )
+        )
+        assert result["success"] is False
+        assert "must be provided together" in result["error"]
+
+    def test_create_rejects_progress_script_without_goal(self):
+        result = json.loads(
+            cronjob(
+                action="create",
+                prompt="Finish acceptance",
+                schedule="every 15m",
+                progress_script="/tmp/acceptance.py",
+            )
+        )
+        assert result["success"] is False
+        assert "must be provided together" in result["error"]
+
+    def test_replacing_progress_probe_resets_stagnation(self, monkeypatch):
+        from cron.jobs import update_job
+
+        monkeypatch.setattr(
+            "tools.cronjob_tools._validate_cron_script_path", lambda path: ""
+        )
+        created = json.loads(
+            cronjob(
+                action="create",
+                prompt="Finish acceptance",
+                schedule="every 15m",
+                progress_script="old_acceptance.py",
+                progress_goal="native acceptance evidence",
+            )
+        )
+        update_job(
+            created["job_id"],
+            {"progress_state": {"no_progress_streak": 2, "last_fingerprint": "old"}},
+        )
+
+        updated = json.loads(
+            cronjob(
+                action="update",
+                job_id=created["job_id"],
+                progress_script="new_acceptance.py",
+            )
+        )
+
+        assert updated["success"] is True
+        assert updated["job"]["progress_state"] == {
+            "no_progress_streak": 0,
+            "last_fingerprint": None,
+            "achieved_criteria": [],
+            "criterion_names": None,
+        }
+
     def test_list_handles_partial_legacy_job_records(self):
         from cron.jobs import save_jobs
 

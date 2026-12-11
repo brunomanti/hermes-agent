@@ -1261,6 +1261,8 @@ def create_job(
     workdir: Optional[str] = None,
     no_agent: bool = False,
     attach_to_session: Optional[bool] = None,
+    progress_script: Optional[str] = None,
+    progress_goal: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Create a new cron job.
@@ -1337,6 +1339,17 @@ def create_job(
     normalized_workdir = _normalize_workdir(workdir)
     normalized_no_agent = bool(no_agent)
     normalized_attach = attach_to_session if isinstance(attach_to_session, bool) else None
+    normalized_progress_script = (
+        str(progress_script).strip() if isinstance(progress_script, str) else None
+    ) or None
+    normalized_progress_goal = (
+        str(progress_goal).strip() if isinstance(progress_goal, str) else None
+    ) or None
+    if bool(normalized_progress_script) != bool(normalized_progress_goal):
+        raise ValueError(
+            "progress_script and progress_goal must be provided together; "
+            "a continuation guard needs both an objective probe and a bounded target."
+        )
 
     # no_agent jobs are meaningless without a script — the script IS the job.
     # Surface this as a clear ValueError at create time so bad configs never
@@ -1427,6 +1440,19 @@ def create_job(
         "enabled_toolsets": normalized_toolsets,
         "workdir": normalized_workdir,
     }
+    if normalized_progress_script:
+        job["progress_probe"] = {
+            "script": normalized_progress_script,
+            "goal": normalized_progress_goal,
+            "pause_after": 3,
+            "revision": uuid.uuid4().hex,
+        }
+        job["progress_state"] = {
+            "no_progress_streak": 0,
+            "last_fingerprint": None,
+            "achieved_criteria": [],
+            "criterion_names": None,
+        }
     # Only persist attach_to_session when explicitly set, so existing jobs and
     # the common case stay byte-identical (absent key => fall back to the
     # global cron.mirror_delivery config, default off).
@@ -1439,6 +1465,259 @@ def create_job(
         save_jobs(jobs)
 
     return job
+
+
+_PROGRESS_SCHEMA = "hermes.progress.v1"
+
+
+class StaleProgressRevisionError(RuntimeError):
+    """A dispatched run no longer matches the persisted probe revision."""
+
+
+_PROGRESS_ACTIVITY_TOKENS = {
+    "activity",
+    "activities",
+    "agent",
+    "branch",
+    "build",
+    "builds",
+    "comment",
+    "comments",
+    "commit",
+    "commits",
+    "coverage",
+    "file",
+    "files",
+    "git",
+    "iteration",
+    "iterations",
+    "issue",
+    "issues",
+    "message",
+    "messages",
+    "prose",
+    "pull",
+    "report",
+    "reports",
+    "request",
+    "requests",
+    "revision",
+    "revisions",
+    "run",
+    "runs",
+    "scheduler",
+    "status",
+    "statuses",
+    "test",
+    "tests",
+    "timestamp",
+    "timestamps",
+    "update",
+    "updates",
+    "work",
+}
+
+
+def normalize_progress_snapshot(raw: str) -> str:
+    """Validate and canonicalize a monotonic acceptance snapshot.
+
+    A probe must emit ``{"schema":"hermes.progress.v1","criteria":{...}}``.
+    Criteria are fixed-name booleans, so only an unsatisfied acceptance gate
+    becoming satisfied can count as progress. Activity proxies are rejected.
+    """
+    try:
+        payload = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("progress probe must emit valid JSON") from exc
+    if not isinstance(payload, dict) or payload.get("schema") != _PROGRESS_SCHEMA:
+        raise ValueError(f"progress probe schema must be {_PROGRESS_SCHEMA!r}")
+    if set(payload) != {"schema", "criteria"}:
+        raise ValueError("progress probe may contain only schema and criteria")
+    criteria = payload.get("criteria")
+    if not isinstance(criteria, dict) or not criteria:
+        raise ValueError("progress probe criteria must be a non-empty object")
+    for name, value in criteria.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("progress criterion names must be non-empty strings")
+        # Split camelCase before lowercasing so aliases such as commitCount do
+        # not bypass the same activity-proxy rejection as commit_count.
+        normalized_name = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])", "_", name.strip()
+        ).lower()
+        name_tokens = set(re.findall(r"[a-z0-9]+", normalized_name))
+        if name_tokens & _PROGRESS_ACTIVITY_TOKENS:
+            raise ValueError(f"progress criterion {name!r} is an activity proxy")
+        if not isinstance(value, bool):
+            raise ValueError(f"progress criterion {name!r} must be boolean")
+    canonical = {"schema": _PROGRESS_SCHEMA, "criteria": dict(sorted(criteria.items()))}
+    return json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+
+
+def _progress_advanced(before: str, after: str) -> bool:
+    before_canonical = normalize_progress_snapshot(before)
+    after_canonical = normalize_progress_snapshot(after)
+    before_criteria = json.loads(before_canonical)["criteria"]
+    after_criteria = json.loads(after_canonical)["criteria"]
+    if set(before_criteria) != set(after_criteria):
+        raise ValueError("progress probe criterion names changed during the run")
+    before_true = {name for name, satisfied in before_criteria.items() if satisfied}
+    after_true = {name for name, satisfied in after_criteria.items() if satisfied}
+    return after_true > before_true
+
+
+def progress_pause_explanation(job: Dict[str, Any], streak: int) -> Optional[str]:
+    """Return the user-facing explanation when stagnation reaches its limit."""
+    probe = job.get("progress_probe") or {}
+    pause_after = int(probe.get("pause_after", 3))
+    if streak < pause_after:
+        return None
+    goal = str(probe.get("goal") or "the job's stated acceptance criterion")
+    count = "three" if pause_after == 3 else str(pause_after)
+    return (
+        f"Paused after {count} consecutive runs without measurable progress toward {goal}. "
+        "The objective acceptance fingerprint did not change, so successful execution, "
+        "commits, or test activity were not counted as progress. Resume only after changing "
+        "the strategy or resolving the blocker."
+    )
+
+
+def _pause_for_broken_progress_probe(
+    job: Dict[str, Any], reason: str, *, preserve_execution_status: bool
+) -> None:
+    explanation = (
+        f"Progress measurement failed closed: {reason}. The job was paused because "
+        "continuing without trustworthy acceptance evidence could create fake progress."
+    )
+    if preserve_execution_status and job.get("last_error"):
+        explanation = f"{explanation} Last run failed: {job['last_error']}"
+    job["enabled"] = False
+    job["state"] = "paused"
+    job["paused_at"] = _hermes_now().isoformat()
+    job["paused_reason"] = explanation
+    job["next_run_at"] = None
+
+
+def _apply_job_progress(
+    job: Dict[str, Any],
+    *,
+    before: str,
+    after: str,
+    preserve_execution_status: bool = False,
+    probe_revision: Optional[str] = None,
+) -> None:
+    """Apply one guarded run's progress result to an in-memory job record."""
+    probe = job.get("progress_probe")
+    if not isinstance(probe, dict):
+        return
+    current_revision = str(probe.get("revision") or "")
+    if probe_revision is not None and current_revision != probe_revision:
+        # The acceptance contract changed while this run was in flight. Its
+        # snapshots belong to the old contract and must not touch the new one.
+        return
+
+    before = normalize_progress_snapshot(before)
+    after = normalize_progress_snapshot(after)
+    before_criteria = json.loads(before)["criteria"]
+    after_criteria = json.loads(after)["criteria"]
+    state = job.setdefault(
+        "progress_state",
+        {
+            "no_progress_streak": 0,
+            "last_fingerprint": None,
+            "achieved_criteria": [],
+            "criterion_names": None,
+        },
+    )
+    achieved = {
+        str(name)
+        for name in (state.get("achieved_criteria") or [])
+        if isinstance(name, str)
+    }
+    before_true = {name for name, satisfied in before_criteria.items() if satisfied}
+    after_true = {name for name, satisfied in after_criteria.items() if satisfied}
+    current_names = set(before_criteria)
+
+    persisted_names = state.get("criterion_names")
+    if persisted_names is None:
+        # The first valid pre-run snapshot fixes the acceptance contract for
+        # this probe revision. Probe/goal replacement creates a new revision
+        # and resets this field.
+        state["criterion_names"] = sorted(current_names)
+    elif set(persisted_names) != current_names:
+        _pause_for_broken_progress_probe(
+            job,
+            "criterion names changed from the persisted acceptance contract",
+            preserve_execution_status=preserve_execution_status,
+        )
+        return
+
+    if set(before_criteria) != set(after_criteria):
+        _pause_for_broken_progress_probe(
+            job,
+            "criterion names changed during the run",
+            preserve_execution_status=preserve_execution_status,
+        )
+        return
+    if not achieved.issubset(before_true):
+        _pause_for_broken_progress_probe(
+            job,
+            "previously achieved criteria regressed before the run",
+            preserve_execution_status=preserve_execution_status,
+        )
+        return
+    if not before_true.issubset(after_true):
+        _pause_for_broken_progress_probe(
+            job,
+            "an achieved criterion regressed during the run",
+            preserve_execution_status=preserve_execution_status,
+        )
+        return
+
+    baseline = achieved | before_true
+    newly_achieved = after_true - baseline
+    state["achieved_criteria"] = sorted(baseline | after_true)
+    if newly_achieved:
+        state["no_progress_streak"] = 0
+        state["last_fingerprint"] = after
+        if not preserve_execution_status:
+            job["last_status"] = "ok"
+        return
+
+    streak = int(state.get("no_progress_streak") or 0) + 1
+    state["no_progress_streak"] = streak
+    state["last_fingerprint"] = after
+    if not preserve_execution_status:
+        job["last_status"] = "stalled"
+
+    pause_reason = progress_pause_explanation(job, streak)
+    if pause_reason:
+        if preserve_execution_status and job.get("last_error"):
+            pause_reason = f"{pause_reason} Last run failed: {job['last_error']}"
+        job["enabled"] = False
+        job["state"] = "paused"
+        job["paused_at"] = _hermes_now().isoformat()
+        job["paused_reason"] = pause_reason
+        job["next_run_at"] = None
+    elif streak >= 2 and job.get("next_run_at"):
+        now = _hermes_now()
+        next_run = datetime.fromisoformat(job["next_run_at"])
+        delay = max(next_run - now, timedelta(minutes=1))
+        multiplier = 2 ** (streak - 1)
+        job["next_run_at"] = (now + delay * multiplier).isoformat()
+
+
+def record_job_progress(job_id: str, *, before: str, after: str) -> Optional[Dict[str, Any]]:
+    """Record objective progress for a guarded recurring job."""
+    with _jobs_lock():
+        jobs = load_jobs()
+        for i, job in enumerate(jobs):
+            if job.get("id") != job_id:
+                continue
+            _apply_job_progress(job, before=before, after=after)
+            jobs[i] = job
+            save_jobs(jobs)
+            return _normalize_job_record(job)
+    return None
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -1506,6 +1785,7 @@ def list_jobs(include_disabled: bool = False) -> List[Dict[str, Any]]:
 
 def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Update a job by ID, refreshing derived schedule fields when needed."""
+    updates = dict(updates or {})
     # Block mutation of immutable fields. ``id`` in particular is a filesystem
     # path component under OUTPUT_DIR — letting an update change it leaks
     # path-escape values into output writes/deletes.
@@ -1529,6 +1809,58 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     updates["workdir"] = None
                 else:
                     updates["workdir"] = _normalize_workdir(_wd)
+
+            if "progress_probe" in updates:
+                raw_probe = updates["progress_probe"]
+                if raw_probe in (None, False, {}):
+                    normalized_probe = None
+                elif not isinstance(raw_probe, dict):
+                    raise ValueError("progress_probe must be an object or null")
+                else:
+                    script = str(raw_probe.get("script") or "").strip()
+                    goal = str(raw_probe.get("goal") or "").strip()
+                    if not script or not goal:
+                        raise ValueError(
+                            "progress_probe requires both a script and a bounded acceptance goal"
+                        )
+                    pause_after = int(raw_probe.get("pause_after", 3))
+                    if pause_after != 3:
+                        raise ValueError("progress_probe pause_after must be exactly 3")
+                    normalized_probe = {
+                        "script": script,
+                        "goal": goal,
+                        "pause_after": 3,
+                    }
+                previous_probe = job.get("progress_probe") or None
+                if normalized_probe is not None:
+                    previous_core = (
+                        {
+                            "script": previous_probe.get("script"),
+                            "goal": previous_probe.get("goal"),
+                            "pause_after": int(previous_probe.get("pause_after", 3)),
+                        }
+                        if isinstance(previous_probe, dict)
+                        else None
+                    )
+                    probe_changed = normalized_probe != previous_core
+                    if probe_changed:
+                        normalized_probe["revision"] = uuid.uuid4().hex
+                    elif isinstance(previous_probe, dict):
+                        normalized_probe["revision"] = str(
+                            previous_probe.get("revision") or uuid.uuid4().hex
+                        )
+                    else:
+                        normalized_probe["revision"] = uuid.uuid4().hex
+                else:
+                    probe_changed = previous_probe is not None
+                updates["progress_probe"] = normalized_probe
+                if probe_changed:
+                    updates["progress_state"] = {
+                        "no_progress_streak": 0,
+                        "last_fingerprint": None,
+                        "achieved_criteria": [],
+                        "criterion_names": None,
+                    }
 
             previous_inference_axes = _normalized_inference_axes(job)
             updated = _apply_skill_fields({**job, **updates})
@@ -1602,6 +1934,36 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
             jobs[i] = updated
             save_jobs(jobs)
             return _normalize_job_record(jobs[i])
+    return None
+
+
+def pause_job_for_probe_revision(
+    job_id: str, probe_revision: str, reason: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Pause *job_id* only while the measured probe contract is current.
+
+    Probe execution happens outside the jobs-file lock. This compare-and-set
+    prevents a failed in-flight old probe from pausing a replacement probe.
+    """
+    with _jobs_lock():
+        jobs = load_jobs()
+        for i, job in enumerate(jobs):
+            if job.get("id") != job_id:
+                continue
+            probe = job.get("progress_probe")
+            current_revision = (
+                str(probe.get("revision") or "") if isinstance(probe, dict) else ""
+            )
+            if current_revision != probe_revision:
+                return None
+            job["enabled"] = False
+            job["state"] = "paused"
+            job["paused_at"] = _hermes_now().isoformat()
+            job["paused_reason"] = reason
+            job["next_run_at"] = None
+            jobs[i] = job
+            save_jobs(jobs)
+            return _normalize_job_record(job)
     return None
 
 
@@ -1686,8 +2048,16 @@ def remove_job(job_id: str) -> bool:
     return False
 
 
-def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
-                 delivery_error: Optional[str] = None):
+def mark_job_run(
+    job_id: str,
+    success: bool,
+    error: Optional[str] = None,
+    delivery_error: Optional[str] = None,
+    *,
+    progress_before: Optional[str] = None,
+    progress_after: Optional[str] = None,
+    progress_revision: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Mark a job as having been run.
     
@@ -1701,6 +2071,17 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
         jobs = load_jobs()
         for i, job in enumerate(jobs):
             if job["id"] == job_id:
+                if progress_revision is not None:
+                    probe = job.get("progress_probe")
+                    current_revision = (
+                        str(probe.get("revision") or "")
+                        if isinstance(probe, dict)
+                        else ""
+                    )
+                    if current_revision != progress_revision:
+                        raise StaleProgressRevisionError(
+                            "progress probe revision changed before run finalization"
+                        )
                 now = _hermes_now().isoformat()
                 job["last_run_at"] = now
                 job["last_status"] = "ok" if success else "error"
@@ -1743,8 +2124,13 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                         save_jobs(jobs)
                         return
                 
-                # Compute next run
-                job["next_run_at"] = compute_next_run(job["schedule"], now)
+                # Compute the next run unless a fail-closed path already paused
+                # the job. Finalization must never make a disabled paused job
+                # look due again.
+                if job.get("state") == "paused" or not job.get("enabled", True):
+                    job["next_run_at"] = None
+                else:
+                    job["next_run_at"] = compute_next_run(job["schedule"], now)
 
                 # If no next run, decide whether this is terminal completion
                 # (one-shot) or a transient failure (recurring schedule couldn't
@@ -1752,7 +2138,9 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 # Recurring jobs must NEVER be silently disabled: that turns a
                 # missing runtime dep into "job completed" and the user's
                 # schedule quietly goes off. See issue #16265.
-                if job["next_run_at"] is None:
+                if job.get("state") == "paused":
+                    pass
+                elif job["next_run_at"] is None:
                     kind = job.get("schedule", {}).get("kind")
                     if kind in {"cron", "interval"}:
                         job["state"] = "error"
@@ -1775,10 +2163,21 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 elif job.get("state") != "paused":
                     job["state"] = "scheduled"
 
+                if progress_before is not None and progress_after is not None:
+                    _apply_job_progress(
+                        job,
+                        before=progress_before,
+                        after=progress_after,
+                        preserve_execution_status=True,
+                        probe_revision=progress_revision,
+                    )
+
+                jobs[i] = job
                 save_jobs(jobs)
-                return
+                return _normalize_job_record(job)
 
         logger.warning("mark_job_run: job_id %s not found, skipping save", job_id)
+        return None
 
 
 def _write_wedged_oneshot_diagnostic(job: Dict[str, Any]) -> None:
@@ -1969,7 +2368,9 @@ def _machine_id() -> str:
     return f"{host}:{os.getpid()}"
 
 
-def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
+def claim_job_for_fire(
+    job_id: str, *, claim_ttl_seconds: int = 300, require_due: bool = False
+) -> bool:
     """Atomically claim a job for a single external 'fire' (multi-machine
     at-most-once). Returns True iff THIS caller won the claim.
 
@@ -1998,6 +2399,13 @@ def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
             if not job.get("enabled", True) or job.get("state") == "paused":
                 return False
             now = _hermes_now()
+            if require_due and job.get("next_run_at"):
+                try:
+                    due_at = _ensure_aware(datetime.fromisoformat(job["next_run_at"]))
+                except (TypeError, ValueError):
+                    return False
+                if due_at > now:
+                    return False
             existing = job.get("fire_claim")
             if existing:
                 try:

@@ -24,9 +24,11 @@ def _reset_scheduler_state():
 
     sched._running_job_ids.clear()
     sched._interrupted_job_ids.clear()
+    sched._persisted_interrupted_job_ids.clear()
     yield
     sched._running_job_ids.clear()
     sched._interrupted_job_ids.clear()
+    sched._persisted_interrupted_job_ids.clear()
 
 
 class TestGetRunningJobIds:
@@ -142,6 +144,43 @@ class TestIsInterrupted:
         assert sched._is_interrupted("job-1") is True
 
 
+class TestClaimJobFinalization:
+    def test_persistence_completes_before_job_leaves_running_set(self):
+        import cron.scheduler as sched
+
+        sched._running_job_ids.add("job-1")
+
+        def persist(_interrupted):
+            # The finalizer owns _running_lock here; inspect the protected set
+            # directly rather than recursively acquiring the non-reentrant lock.
+            assert "job-1" in sched._running_job_ids
+            return {"id": "job-1", "last_status": "ok"}
+
+        authoritative, interrupted = sched._finalize_job_run("job-1", persist)
+
+        assert interrupted is False
+        assert authoritative["last_status"] == "ok"
+        assert "job-1" not in sched.get_running_job_ids()
+
+    def test_shutdown_persistence_is_not_repeated_by_worker(self):
+        import cron.scheduler as sched
+
+        sched._running_job_ids.add("job-1")
+        persisted = {"id": "job-1", "last_status": "error"}
+        with (
+            patch("cron.scheduler.mark_job_run", return_value=persisted) as mock_mark,
+            patch("cron.scheduler.get_job", return_value=persisted),
+        ):
+            assert sched.mark_running_jobs_interrupted("shutdown") == ["job-1"]
+            authoritative, interrupted = sched._finalize_job_run(
+                "job-1", lambda _interrupted: mock_mark("job-1", True)
+            )
+
+        assert interrupted is True
+        assert authoritative == persisted
+        assert mock_mark.call_count == 1
+        assert "job-1" not in sched.get_running_job_ids()
+
 class TestConsumeInterruptedFlag:
 
     def test_true_and_clears_when_marked(self):
@@ -183,9 +222,17 @@ class TestRunOneJobHonoursInterruptedFlag:
             result = sched.run_one_job(job)
 
         assert result is True
-        # The would-be "success" write must NOT happen -- the shutdown
-        # path already wrote the authoritative interrupted status.
-        mock_mark.assert_not_called()
+        # Atomic finalization must persist the interruption as an error; it must
+        # never write the would-be successful result.
+        mock_mark.assert_called_once_with(
+            "job-1",
+            False,
+            "Interrupted by gateway shutdown before the run finished (tool subprocess was killed mid-flight).",
+            delivery_error=None,
+            progress_before=None,
+            progress_after=None,
+            progress_revision=None,
+        )
         # Flag is consumed so a later, unrelated fire of the same job ID
         # isn't permanently silenced.
         assert job["id"] not in sched._interrupted_job_ids
@@ -231,11 +278,45 @@ class TestRunOneJobHonoursInterruptedFlag:
         assert "plausible final response" not in delivered_content
 
 
+    def test_output_failure_after_shutdown_finalization_does_not_finalize_twice(self):
+        import cron.scheduler as sched
+
+        job = self._make_job()
+        authoritative = {
+            "id": job["id"],
+            "last_status": "error",
+            "last_error": "shutdown",
+        }
+        sched._running_job_ids.add(job["id"])
+        sched._interrupted_job_ids.add(job["id"])
+        sched._persisted_interrupted_job_ids.add(job["id"])
+
+        with (
+            patch("cron.scheduler.claim_dispatch", return_value=True),
+            patch("agent.secret_scope.set_secret_scope", return_value=None),
+            patch("agent.secret_scope.build_profile_secret_scope", return_value=None),
+            patch("agent.secret_scope.reset_secret_scope"),
+            patch(
+                "cron.scheduler.run_job",
+                return_value=(True, "full output", "plausible response", None),
+            ),
+            patch("cron.scheduler.get_job", return_value=authoritative),
+            patch(
+                "cron.scheduler.save_job_output",
+                side_effect=OSError("output disk full"),
+            ),
+            patch("cron.scheduler.mark_job_run") as mock_mark,
+        ):
+            assert sched.run_one_job(job) is False
+
+        mock_mark.assert_not_called()
+
     def test_exception_path_also_honours_interrupted_flag(self):
         import cron.scheduler as sched
 
         job = self._make_job()
         sched._interrupted_job_ids.add(job["id"])
+        sched._persisted_interrupted_job_ids.add(job["id"])
 
         with patch("cron.scheduler.claim_dispatch", return_value=True), \
              patch("agent.secret_scope.set_secret_scope", return_value=None), \

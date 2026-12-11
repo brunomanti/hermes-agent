@@ -231,6 +231,28 @@ What they do:
 
 **Name-based lookup.** All four mutating verbs (`pause`, `resume`, `run`, `remove`, `edit`) plus the agent's `cronjob` tool now accept a job **name** (case-insensitive) in place of the hex ID. The agent and CLI both prefer an exact ID match if one exists; ambiguous name matches (multiple jobs sharing the same name) are refused with the full list of candidate IDs so you can pick one explicitly. Names are not unique, so this guard is load-bearing — it prevents silently mutating the wrong job when two share a name.
 
+## Capability-governed continuation jobs
+
+Long-running continuation jobs can attach an objective acceptance probe. The probe runs before and after each agent execution and must emit one JSON object:
+
+```json
+{
+  "schema": "hermes.progress.v1",
+  "criteria": {
+    "native_cuda_training": true,
+    "checkpoint_continuation_equivalent": false
+  }
+}
+```
+
+Configure `progress_script` and `progress_goal` together. The script must live under the active profile's `scripts/` directory; `progress_goal` is a bounded plain-language capability goal. Criterion values must be booleans. Criterion names that describe activity—such as commits, builds, files, test/run counts, reports, comments, timestamps, revisions, or status prose—are rejected, including camelCase aliases.
+
+The first valid snapshot fixes the criterion-name set for that probe revision. Later runs must use exactly the same set, so adding phase or milestone counters fails closed instead of creating fresh ways to reset stagnation. A criterion can move from `false` to `true` only once for one probe revision. Previously achieved criteria cannot regress. Changing the probe script or goal creates a new revision and resets its acceptance state; an in-flight result from the old revision cannot modify, pause, or deliver output for the replacement.
+
+When no capability criterion changes, Hermes applies exponential backoff. After three consecutive unchanged runs, it pauses the job and reports which bounded goal failed to change. A malformed or failed probe pauses the job before unmeasured work can continue. Agent execution failures remain failures even when capability evidence changes.
+
+This guard is intended for autonomous implementation loops where ordinary activity must not be mistaken for progress. Script-only watchdogs normally use their own fixed-output and silence semantics instead.
+
 ## How it works
 
 **Cron execution is handled by the gateway daemon.** The gateway ticks the scheduler every 60 seconds, running any due jobs in isolated agent sessions.

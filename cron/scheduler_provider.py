@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -104,7 +105,20 @@ class CronScheduler(ABC):
         from cron.executions import create_execution
         from cron.scheduler import run_one_job
 
-        if not claim_job_for_fire(job_id):
+        job = get_job(job_id)
+        if job is None:
+            return False
+        next_run_at = job.get("next_run_at")
+        if next_run_at:
+            try:
+                due_at = datetime.fromisoformat(next_run_at)
+                if due_at.tzinfo is None:
+                    due_at = due_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) < due_at:
+                    return False  # stale external fire; persisted backoff wins
+            except (TypeError, ValueError):
+                return False
+        if not claim_job_for_fire(job_id, require_due=True):
             return False  # another machine already claimed this fire
         job = get_job(job_id)
         if job is None:
